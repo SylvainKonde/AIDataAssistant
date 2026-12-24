@@ -1,16 +1,16 @@
-
 """
 AI Data Assistant - Dépôt du dictionnaire de données.
 
 Rôle :
-    - stocker les métadonnées des bases externes ;
-    - conserver les tables et les vues explorées ;
-    - conserver les colonnes et leurs propriétés ;
-    - conserver les relations entre les tables ;
-    - permettre l'ajout de descriptions métier.
+    - stocker les métadonnées des bases externes (tables, vues, colonnes,
+      relations) dans la base SQLite interne data/ai_data_assistant.db ;
+    - synchroniser ces métadonnées de façon transactionnelle ;
+    - conserver les descriptions métier.
 
-Les données sont stockées dans la base SQLite interne :
-    data/ai_data_assistant.db
+Synchronisation : la dernière exploration fait foi. Les objets et colonnes
+absents sont supprimés (avec leurs descriptions). Les relations sont
+remplacées. Une exploration entièrement vide est refusée si le dictionnaire
+contient déjà des objets.
 """
 
 from __future__ import annotations
@@ -30,10 +30,6 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-# ----------------------------------------------------------------------
-# Configuration
-# ----------------------------------------------------------------------
-
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATA_DIR = PROJECT_ROOT / "data"
 DEFAULT_DB_NAME = "ai_data_assistant.db"
@@ -41,17 +37,9 @@ DEFAULT_DB_NAME = "ai_data_assistant.db"
 SQLITE_TIMEOUT = 10
 
 
-# ----------------------------------------------------------------------
-# Exceptions
-# ----------------------------------------------------------------------
-
 class DataDictionaryError(Exception):
     """Erreur contrôlée du dépôt du dictionnaire de données."""
 
-
-# ----------------------------------------------------------------------
-# Structure SQLite
-# ----------------------------------------------------------------------
 
 _CREATE_OBJECTS_TABLE = """
 CREATE TABLE IF NOT EXISTS dictionary_objects (
@@ -64,12 +52,7 @@ CREATE TABLE IF NOT EXISTS dictionary_objects (
     description     TEXT,
     synced_at       TEXT NOT NULL,
 
-    UNIQUE (
-        connection_id,
-        schema_name,
-        object_name,
-        object_type
-    )
+    UNIQUE (connection_id, schema_name, object_name, object_type)
 )
 """
 
@@ -111,31 +94,17 @@ CREATE TABLE IF NOT EXISTS dictionary_foreign_keys (
 """
 
 _CREATE_INDEXES = (
-    """
-    CREATE INDEX IF NOT EXISTS idx_dictionary_objects_connection
-    ON dictionary_objects(connection_id)
-    """,
-    """
-    CREATE INDEX IF NOT EXISTS idx_dictionary_columns_object
-    ON dictionary_columns(object_id)
-    """,
-    """
-    CREATE INDEX IF NOT EXISTS idx_dictionary_foreign_keys_object
-    ON dictionary_foreign_keys(object_id)
-    """,
+    """CREATE INDEX IF NOT EXISTS idx_dictionary_objects_connection
+       ON dictionary_objects(connection_id)""",
+    """CREATE INDEX IF NOT EXISTS idx_dictionary_columns_object
+       ON dictionary_columns(object_id)""",
+    """CREATE INDEX IF NOT EXISTS idx_dictionary_foreign_keys_object
+       ON dictionary_foreign_keys(object_id)""",
 )
 
 
-# ======================================================================
-# Dépôt
-# ======================================================================
-
 class DataDictionaryRepository:
-    """
-    Gestion permanente du dictionnaire de données.
-
-    Chaque opération ouvre sa propre connexion SQLite.
-    """
+    """Gestion permanente du dictionnaire. Chaque opération ouvre sa connexion SQLite."""
 
     def __init__(self, db_path: str | Path | None = None) -> None:
         self._db_path = (
@@ -149,506 +118,374 @@ class DataDictionaryRepository:
         """Chemin de la base SQLite interne."""
         return self._db_path
 
-    # ------------------------------------------------------------------
-    # Initialisation
-    # ------------------------------------------------------------------
-
     def initialize(self) -> None:
-        """
-        Crée les tables du dictionnaire si elles n'existent pas.
-
-        Ne supprime et ne modifie aucune donnée existante.
-        """
-
+        """Crée les tables si elles n'existent pas, sans toucher aux données."""
         try:
-            self._db_path.parent.mkdir(
-                parents=True,
-                exist_ok=True,
-            )
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
 
             with self._connect() as db:
-                db.execute("PRAGMA foreign_keys = ON")
-
                 db.execute(_CREATE_OBJECTS_TABLE)
                 db.execute(_CREATE_COLUMNS_TABLE)
                 db.execute(_CREATE_FOREIGN_KEYS_TABLE)
-
                 for statement in _CREATE_INDEXES:
                     db.execute(statement)
 
             logger.info("Dépôt du dictionnaire initialisé.")
 
         except (OSError, sqlite3.Error) as exc:
-            logger.error(
-                "Initialisation du dictionnaire impossible : %s",
-                type(exc).__name__,
-            )
+            logger.error("Initialisation du dictionnaire impossible : %s",
+                         type(exc).__name__)
             raise DataDictionaryError(
                 "Initialisation du dictionnaire impossible."
             ) from None
 
-    # ------------------------------------------------------------------
-    # Accès à SQLite
-    # ------------------------------------------------------------------
-
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        """
-        Ouvre une connexion SQLite et garantit sa fermeture.
-        Valide la transaction en cas de succès et l'annule en cas d'erreur.
-        """
-
-        with closing(
-            sqlite3.connect(
-                self._db_path,
-                timeout=SQLITE_TIMEOUT,
-            )
-        ) as db:
-
+        """Connexion SQLite : commit en cas de succès, rollback sinon, toujours fermée."""
+        with closing(sqlite3.connect(self._db_path, timeout=SQLITE_TIMEOUT)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys = ON")
-
             try:
                 yield db
                 db.commit()
-
             except BaseException:
                 db.rollback()
                 raise
 
-    # ------------------------------------------------------------------
-    # Méthode interne : date UTC
-    # ------------------------------------------------------------------
-
     @staticmethod
     def _now() -> str:
-        """Retourne la date et l'heure actuelles en UTC."""
         return datetime.now(UTC).isoformat(timespec="seconds")
 
-
     # ------------------------------------------------------------------
-    # Enregistrement d'une exploration
+    # Synchronisation
     # ------------------------------------------------------------------
-
     def save_exploration(self, exploration: dict) -> dict:
         """
-        Enregistre les métadonnées issues de explore_database().
-
-        Les objets, colonnes et clés étrangères sont enregistrés
-        dans une transaction unique.
-
-        Les descriptions métier existantes sont conservées.
+        Synchronise le dictionnaire avec le résultat d'explore_database(),
+        dans une transaction unique. Les descriptions métier sont conservées.
         """
-
         if not isinstance(exploration, dict):
-            raise DataDictionaryError(
-                "Les données d'exploration sont invalides."
-            )
+            raise DataDictionaryError("Les données d'exploration sont invalides.")
 
         connection_id = exploration.get("connectionId")
         schemas = exploration.get("schemas")
 
         if not isinstance(connection_id, str) or not connection_id.strip():
-            raise DataDictionaryError(
-                "L'identifiant de connexion est obligatoire."
-            )
-
+            raise DataDictionaryError("L'identifiant de connexion est obligatoire.")
         if not isinstance(schemas, list):
-            raise DataDictionaryError(
-                "La liste des schémas est invalide."
-            )
+            raise DataDictionaryError("La liste des schémas est invalide.")
 
         connection_id = connection_id.strip()
         now = self._now()
-
-        object_count = 0
+        seen_objects: set[int] = set()
         column_count = 0
         foreign_key_count = 0
 
         try:
             with self._connect() as db:
+                # Verrou d'écriture dès le départ : lecture et écriture cohérentes.
+                db.execute("BEGIN IMMEDIATE")
 
-                for schema in schemas:
-
-                    if not isinstance(schema, dict):
-                        raise DataDictionaryError(
-                            "Un schéma contient des données invalides."
-                        )
-
-                    schema_name = schema.get("name")
-
-                    if not isinstance(schema_name, str):
-                        raise DataDictionaryError(
-                            "Nom de schéma invalide."
-                        )
-
-                    for collection_name, object_type in (
-                        ("tables", "table"),
-                        ("views", "view"),
-                    ):
-
-                        objects = schema.get(collection_name, [])
-
-                        if not isinstance(objects, list):
-                            raise DataDictionaryError(
-                                "Liste des objets invalide."
-                            )
-
-                        for obj in objects:
-
-                            if not isinstance(obj, dict):
-                                raise DataDictionaryError(
-                                    "Objet de base de données invalide."
-                                )
-
-                            object_name = obj.get("name")
-                            columns = obj.get("columns", [])
-
-                            if (
-                                not isinstance(object_name, str)
-                                or not object_name.strip()
-                                or not isinstance(columns, list)
-                            ):
-                                raise DataDictionaryError(
-                                    "Structure de table ou de vue invalide."
-                                )
-
-                            db.execute(
-                                """
-                                INSERT INTO dictionary_objects (
-                                    connection_id,
-                                    schema_name,
-                                    object_name,
-                                    object_type,
-                                    synced_at
-                                )
-                                VALUES (?, ?, ?, ?, ?)
-
-                                ON CONFLICT (
-                                    connection_id,
-                                    schema_name,
-                                    object_name,
-                                    object_type
-                                )
-                                DO UPDATE SET
-                                    synced_at = excluded.synced_at
-                                """,
-                                (
-                                    connection_id,
-                                    schema_name,
-                                    object_name,
-                                    object_type,
-                                    now,
-                                ),
-                            )
-
-                            row = db.execute(
-                                """
-                                SELECT id
-                                FROM dictionary_objects
-                                WHERE connection_id = ?
-                                  AND schema_name = ?
-                                  AND object_name = ?
-                                  AND object_type = ?
-                                """,
-                                (
-                                    connection_id,
-                                    schema_name,
-                                    object_name,
-                                    object_type,
-                                ),
-                            ).fetchone()
-
-                            object_id = row["id"]
-                            object_count += 1
-
-                            for position, column in enumerate(columns, start=1):
-
-                                if not isinstance(column, dict):
-                                    raise DataDictionaryError(
-                                        "Colonne invalide."
-                                    )
-
-                                column_name = column.get("name")
-
-                                if not isinstance(column_name, str):
-                                    raise DataDictionaryError(
-                                        "Nom de colonne invalide."
-                                    )
-
-                                nullable = int(
-                                    bool(column.get("nullable", True))
-                                )
-
-                                primary_key = int(
-                                    bool(column.get("primaryKey", False))
-                                )
-
-                                default_value = column.get("default")
-
-                                db.execute(
-                                    """
-                                    INSERT INTO dictionary_columns (
-                                        object_id,
-                                        ordinal_position,
-                                        column_name,
-                                        data_type,
-                                        nullable,
-                                        default_value,
-                                        is_primary_key
-                                    )
-                                    VALUES (?, ?, ?, ?, ?, ?, ?)
-
-                                    ON CONFLICT (object_id, column_name)
-                                    DO UPDATE SET
-                                        ordinal_position = excluded.ordinal_position,
-                                        data_type = excluded.data_type,
-                                        nullable = excluded.nullable,
-                                        default_value = excluded.default_value,
-                                        is_primary_key = excluded.is_primary_key
-                                    """,
-                                    (
-                                        object_id,
-                                        position,
-                                        column_name,
-                                        str(column.get("type", "UNKNOWN")),
-                                        nullable,
-                                        (
-                                            str(default_value)
-                                            if default_value is not None
-                                            else None
-                                        ),
-                                        primary_key,
-                                    ),
-                                )
-
-                                column_count += 1
-
-                            # Les relations sont enregistrées pour les tables.
-                            if object_type == "table":
-
-                                foreign_keys = obj.get("foreignKeys", [])
-
-                                if not isinstance(foreign_keys, list):
-                                    raise DataDictionaryError(
-                                        "Liste des clés étrangères invalide."
-                                    )
-
-                                for fk in foreign_keys:
-
-                                    if not isinstance(fk, dict):
-                                        raise DataDictionaryError(
-                                            "Clé étrangère invalide."
-                                        )
-
-                                    constrained_columns = (
-                                        fk.get("constrained_columns") or []
-                                    )
-
-                                    referred_columns = (
-                                        fk.get("referred_columns") or []
-                                    )
-
-                                    if (
-                                        len(constrained_columns)
-                                        != len(referred_columns)
-                                    ):
-                                        raise DataDictionaryError(
-                                            "Relation entre colonnes incohérente."
-                                        )
-
-                                    for position, (
-                                        source_column,
-                                        target_column,
-                                    ) in enumerate(
-                                        zip(
-                                            constrained_columns,
-                                            referred_columns,
-                                        ),
-                                        start=1,
-                                    ):
-
-                                        db.execute(
-                                            """
-                                            INSERT INTO dictionary_foreign_keys (
-                                                object_id,
-                                                constraint_name,
-                                                ordinal_position,
-                                                column_name,
-                                                referenced_schema,
-                                                referenced_table,
-                                                referenced_column
-                                            )
-                                            VALUES (?, ?, ?, ?, ?, ?, ?)
-                                            """,
-                                            (
-                                                object_id,
-                                                fk.get("name"),
-                                                position,
-                                                source_column,
-                                                fk.get("referred_schema"),
-                                                fk.get("referred_table"),
-                                                target_column,
-                                            ),
-                                        )
-
-                                        foreign_key_count += 1
-
-                return {
-                    "connectionId": connection_id,
-                    "objectCount": object_count,
-                    "columnCount": column_count,
-                    "foreignKeyCount": foreign_key_count,
-                    "success": True,
+                existing = {
+                    row["id"] for row in db.execute(
+                        "SELECT id FROM dictionary_objects WHERE connection_id = ?",
+                        (connection_id,),
+                    )
                 }
 
-        except DataDictionaryError:
-            raise
+                for schema in schemas:
+                    if not isinstance(schema, dict) or not isinstance(schema.get("name"), str):
+                        raise DataDictionaryError("Un schéma contient des données invalides.")
+
+                    for collection, object_type in (("tables", "table"), ("views", "view")):
+                        objects = schema.get(collection, [])
+                        if not isinstance(objects, list):
+                            raise DataDictionaryError("Liste des objets invalide.")
+
+                        for obj in objects:
+                            object_id = self._upsert_object(
+                                db, connection_id, schema["name"], object_type, obj, now
+                            )
+                            seen_objects.add(object_id)
+                            column_count += self._sync_columns(db, object_id, obj["columns"])
+                            foreign_key_count += self._replace_foreign_keys(
+                                db, object_id,
+                                obj.get("foreignKeys", []) if object_type == "table" else [],
+                            )
+
+                if existing and not seen_objects:
+                    raise DataDictionaryError(
+                        "L'exploration ne contient aucun objet : le dictionnaire "
+                        "existant est conservé. Vérifiez les droits du compte."
+                    )
+
+                obsolete = existing - seen_objects
+                db.executemany(
+                    "DELETE FROM dictionary_objects WHERE id = ?",
+                    [(object_id,) for object_id in obsolete],
+                )
 
         except sqlite3.Error as exc:
-            logger.error(
-                "Enregistrement de l'exploration impossible : %s",
-                type(exc).__name__,
-            )
-
+            logger.error("Enregistrement de l'exploration impossible : %s",
+                         type(exc).__name__)
             raise DataDictionaryError(
                 "Enregistrement de l'exploration impossible."
             ) from None
 
+        return {
+            "connectionId": connection_id,
+            "objectCount": len(seen_objects),
+            "columnCount": column_count,
+            "foreignKeyCount": foreign_key_count,
+            "removedObjectCount": len(obsolete),
+            "success": True,
+        }
 
-            # ------------------------------------------------------------------
-            # Lecture du dictionnaire
-            # ------------------------------------------------------------------
+    @staticmethod
+    def _upsert_object(db, connection_id, schema_name, object_type, obj, now) -> int:
+        if (
+            not isinstance(obj, dict)
+            or not isinstance(obj.get("name"), str)
+            or not obj["name"].strip()
+            or not isinstance(obj.get("columns"), list)
+        ):
+            raise DataDictionaryError("Structure de table ou de vue invalide.")
 
-    def get_exploration(self, connection_id: str) -> dict:
-        """
-        Récupère le dictionnaire complet d'une connexion.
+        key = (connection_id, schema_name, obj["name"], object_type)
+        db.execute(
+            """
+            INSERT INTO dictionary_objects
+                (connection_id, schema_name, object_name, object_type, synced_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (connection_id, schema_name, object_name, object_type)
+            DO UPDATE SET synced_at = excluded.synced_at
+            """,
+            (*key, now),
+        )
+        return db.execute(
+            """
+            SELECT id FROM dictionary_objects
+            WHERE connection_id = ? AND schema_name = ?
+              AND object_name = ? AND object_type = ?
+            """,
+            key,
+        ).fetchone()["id"]
 
-        Retourne les schémas, tables, vues, colonnes,
-        clés primaires et clés étrangères.
-        """
+    @staticmethod
+    def _sync_columns(db, object_id: int, columns: list) -> int:
+        names: set[str] = set()
 
-        if not isinstance(connection_id, str) or not connection_id.strip():
-            raise DataDictionaryError(
-                "L'identifiant de connexion est invalide."
+        for position, column in enumerate(columns, start=1):
+            if not isinstance(column, dict) or not isinstance(column.get("name"), str):
+                raise DataDictionaryError("Colonne invalide.")
+
+            default = column.get("default")
+            names.add(column["name"])
+            db.execute(
+                """
+                INSERT INTO dictionary_columns
+                    (object_id, ordinal_position, column_name, data_type,
+                     nullable, default_value, is_primary_key)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (object_id, column_name)
+                DO UPDATE SET
+                    ordinal_position = excluded.ordinal_position,
+                    data_type        = excluded.data_type,
+                    nullable         = excluded.nullable,
+                    default_value    = excluded.default_value,
+                    is_primary_key   = excluded.is_primary_key
+                """,
+                (
+                    object_id, position, column["name"],
+                    str(column.get("type", "UNKNOWN")),
+                    int(bool(column.get("nullable", True))),
+                    None if default is None else str(default),
+                    int(bool(column.get("primaryKey", False))),
+                ),
             )
+
+        stored = db.execute(
+            "SELECT id, column_name FROM dictionary_columns WHERE object_id = ?",
+            (object_id,),
+        ).fetchall()
+        db.executemany(
+            "DELETE FROM dictionary_columns WHERE id = ?",
+            [(row["id"],) for row in stored if row["column_name"] not in names],
+        )
+        return len(names)
+
+    @staticmethod
+    def _replace_foreign_keys(db, object_id: int, foreign_keys: list) -> int:
+        if not isinstance(foreign_keys, list):
+            raise DataDictionaryError("Liste des clés étrangères invalide.")
+
+        db.execute("DELETE FROM dictionary_foreign_keys WHERE object_id = ?", (object_id,))
+        count = 0
+
+        for fk in foreign_keys:
+            if not isinstance(fk, dict):
+                raise DataDictionaryError("Clé étrangère invalide.")
+
+            sources = fk.get("constrained_columns") or []
+            targets = fk.get("referred_columns") or []
+            if len(sources) != len(targets):
+                raise DataDictionaryError("Relation entre colonnes incohérente.")
+
+            for position, (source, target) in enumerate(zip(sources, targets), start=1):
+                db.execute(
+                    """
+                    INSERT INTO dictionary_foreign_keys
+                        (object_id, constraint_name, ordinal_position, column_name,
+                         referenced_schema, referenced_table, referenced_column)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (object_id, fk.get("name"), position, source,
+                     fk.get("referred_schema"), fk.get("referred_table"), target),
+                )
+                count += 1
+
+        return count
+
+    # ------------------------------------------------------------------
+    # Descriptions métier
+    # ------------------------------------------------------------------
+    def update_table_description(
+        self, connection_id: str, schema_name: str, object_name: str,
+        object_type: str, description: str,
+    ) -> None:
+        """Enregistre la description d'une table ou d'une vue (vide = effacée)."""
+        self._update_description(
+            """
+            UPDATE dictionary_objects SET description = ?
+            WHERE connection_id = ? AND schema_name = ?
+              AND object_name = ? AND object_type = ?
+            """,
+            (self._clean_description(description), connection_id,
+             schema_name, object_name, object_type),
+        )
+
+    def update_column_description(
+        self, connection_id: str, schema_name: str, object_name: str,
+        object_type: str, column_name: str, description: str,
+    ) -> None:
+        """Enregistre la description d'une colonne (vide = effacée)."""
+        self._update_description(
+            """
+            UPDATE dictionary_columns SET description = ?
+            WHERE column_name = ? AND object_id = (
+                SELECT id FROM dictionary_objects
+                WHERE connection_id = ? AND schema_name = ?
+                  AND object_name = ? AND object_type = ?
+            )
+            """,
+            (self._clean_description(description), column_name, connection_id,
+             schema_name, object_name, object_type),
+        )
+
+    @staticmethod
+    def _clean_description(description: object) -> str | None:
+        if not isinstance(description, str):
+            raise DataDictionaryError("La description est invalide.")
+        return description.strip() or None
+
+    def _update_description(self, statement: str, values: tuple) -> None:
+        try:
+            with self._connect() as db:
+                if db.execute(statement, values).rowcount != 1:
+                    raise DataDictionaryError(
+                        "Élément introuvable dans le dictionnaire. Actualisez la page."
+                    )
+        except sqlite3.Error as exc:
+            logger.error("Enregistrement de la description impossible : %s",
+                         type(exc).__name__)
+            raise DataDictionaryError(
+                "Enregistrement de la description impossible."
+            ) from None
+
+    # ------------------------------------------------------------------
+    # Lecture
+    # ------------------------------------------------------------------
+    def get_exploration(self, connection_id: str) -> dict:
+        """Retourne le dictionnaire complet d'une connexion."""
+        if not isinstance(connection_id, str) or not connection_id.strip():
+            raise DataDictionaryError("L'identifiant de connexion est invalide.")
 
         connection_id = connection_id.strip()
 
         try:
             with self._connect() as db:
-
                 objects = db.execute(
                     """
-                    SELECT *
-                    FROM dictionary_objects
+                    SELECT * FROM dictionary_objects
                     WHERE connection_id = ?
                     ORDER BY schema_name, object_type, object_name
                     """,
                     (connection_id,),
                 ).fetchall()
 
-                schemas = {}
+                schemas: dict[str, dict] = {}
 
                 for obj in objects:
-
                     schema_name = obj["schema_name"]
+                    schema = schemas.setdefault(
+                        schema_name, {"name": schema_name, "tables": [], "views": []}
+                    )
 
-                    if schema_name not in schemas:
-                        schemas[schema_name] = {
-                            "name": schema_name,
-                            "tables": [],
-                            "views": [],
-                        }
-
-                    columns = db.execute(
-                        """
-                        SELECT *
-                        FROM dictionary_columns
-                        WHERE object_id = ?
-                        ORDER BY ordinal_position
-                        """,
-                        (obj["id"],),
-                    ).fetchall()
-
-                    object_columns = [
+                    columns = [
                         {
-                            "name": column["column_name"],
-                            "type": column["data_type"],
-                            "nullable": bool(column["nullable"]),
-                            "default": column["default_value"],
-                            "primaryKey": bool(column["is_primary_key"]),
-                            "description": column["description"],
+                            "name": row["column_name"],
+                            "type": row["data_type"],
+                            "nullable": bool(row["nullable"]),
+                            "default": row["default_value"],
+                            "primaryKey": bool(row["is_primary_key"]),
+                            "description": row["description"],
                         }
-                        for column in columns
+                        for row in db.execute(
+                            "SELECT * FROM dictionary_columns WHERE object_id = ? "
+                            "ORDER BY ordinal_position",
+                            (obj["id"],),
+                        )
                     ]
 
-                    object_info = {
+                    info = {
                         "name": obj["object_name"],
                         "schema": schema_name,
                         "type": obj["object_type"],
                         "description": obj["description"],
-                        "columns": object_columns,
+                        "syncedAt": obj["synced_at"],
+                        "columns": columns,
                     }
 
                     if obj["object_type"] == "table":
-
-                        foreign_keys = db.execute(
-                            """
-                            SELECT *
-                            FROM dictionary_foreign_keys
-                            WHERE object_id = ?
-                            ORDER BY constraint_name, ordinal_position
-                            """,
-                            (obj["id"],),
-                        ).fetchall()
-
-                        object_info["foreignKeys"] = [
+                        info["foreignKeys"] = [
                             {
-                                "name": fk["constraint_name"],
-                                "column": fk["column_name"],
-                                "referred_schema": fk["referenced_schema"],
-                                "referred_table": fk["referenced_table"],
-                                "referred_column": fk["referenced_column"],
+                                "name": row["constraint_name"],
+                                "column": row["column_name"],
+                                "referred_schema": row["referenced_schema"],
+                                "referred_table": row["referenced_table"],
+                                "referred_column": row["referenced_column"],
                             }
-                            for fk in foreign_keys
+                            for row in db.execute(
+                                "SELECT * FROM dictionary_foreign_keys WHERE object_id = ? "
+                                "ORDER BY constraint_name, ordinal_position",
+                                (obj["id"],),
+                            )
                         ]
-
-                        object_info["primaryKeys"] = [
-                            column["name"]
-                            for column in object_columns
-                            if column["primaryKey"]
+                        info["primaryKeys"] = [
+                            c["name"] for c in columns if c["primaryKey"]
                         ]
-
-                    collection = (
-                        "tables"
-                        if obj["object_type"] == "table"
-                        else "views"
-                    )
-
-                    schemas[schema_name][collection].append(object_info)
-
-                result_schemas = list(schemas.values())
-
-                return {
-                    "connectionId": connection_id,
-                    "schemas": result_schemas,
-                    "tableCount": sum(
-                        len(schema["tables"])
-                        for schema in result_schemas
-                    ),
-                    "viewCount": sum(
-                        len(schema["views"])
-                        for schema in result_schemas
-                    ),
-                }
+                        schema["tables"].append(info)
+                    else:
+                        schema["views"].append(info)
 
         except sqlite3.Error as exc:
-            logger.error(
-                "Lecture du dictionnaire impossible : %s",
-                type(exc).__name__,
-            )
+            logger.error("Lecture du dictionnaire impossible : %s", type(exc).__name__)
+            raise DataDictionaryError("Lecture du dictionnaire impossible.") from None
 
-            raise DataDictionaryError(
-                "Lecture du dictionnaire impossible."
-            ) from None
+        result = list(schemas.values())
+        return {
+            "connectionId": connection_id,
+            "schemas": result,
+            "tableCount": sum(len(s["tables"]) for s in result),
+            "viewCount": sum(len(s["views"]) for s in result),
+        }

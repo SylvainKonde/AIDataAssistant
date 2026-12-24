@@ -1,11 +1,10 @@
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls.Basic
-import ".."
 
 /*
  * AI Data Assistant - Panneau de détails d'un objet
- * (frontend/components/dictionary/ObjectDetailsPane.qml)
+ * (frontend/components/ObjectDetailsPane.qml)
  *
  * En-tête + quatre onglets : Colonnes, Relations, Documentation, Informations techniques.
  *
@@ -29,11 +28,12 @@ Rectangle {
     signal tableDescriptionSaved(string schema, string name, string text)
     signal columnDescriptionSaved(string schema, string table, string column, string text)
 
-    readonly property var data: objectData || ({})
-    readonly property var columnList: data.columns ? data.columns : []
-    readonly property var relationList: data.relations ? data.relations : []
-    readonly property string objectKey: String(data.schema || "") + "." + String(data.name || "")
-                                        + "|" + String(data.kind || "table")
+    // Ne pas nommer cette propriété `data` : c'est la liste des enfants d'un Item.
+    readonly property var info: objectData || ({})
+    readonly property var columnList: info.columns ? info.columns : []
+    readonly property var relationList: info.relations ? info.relations : []
+    readonly property string objectKey: String(info.schema || "") + "." + String(info.name || "")
+                                        + "|" + String(info.kind || "table")
 
     readonly property var tabs: [
         { label: qsTr("Colonnes"),                count: columnList.length },
@@ -67,11 +67,11 @@ Rectangle {
 
         ObjectHeader {
             Layout.fillWidth: true
-            schema: String(root.data.schema || "")
-            name: String(root.data.name || "")
-            kind: String(root.data.kind || "table")
-            description: String(root.data.description || "")
-            syncedAt: String(root.data.syncedAt || "")
+            schema: String(root.info.schema || "")
+            name: String(root.info.name || "")
+            kind: String(root.info.kind || "table")
+            description: String(root.info.description || "")
+            syncedAt: String(root.info.syncedAt || "")
         }
 
         // ---------------- Onglets ----------------
@@ -175,25 +175,25 @@ Rectangle {
 
             DocumentationTab {
                 objectKey: root.objectKey
-                tableDescription: String(root.data.description || "")
+                tableDescription: String(root.info.description || "")
                 columnList: root.columnList
                 saving: root.saving
                 saveError: root.saveError
 
                 onTableDescriptionSaved: (text) =>
-                    root.tableDescriptionSaved(String(root.data.schema || ""),
-                                               String(root.data.name || ""), text)
+                    root.tableDescriptionSaved(String(root.info.schema || ""),
+                                               String(root.info.name || ""), text)
                 onColumnDescriptionSaved: (column, text) =>
-                    root.columnDescriptionSaved(String(root.data.schema || ""),
-                                                String(root.data.name || ""), column, text)
+                    root.columnDescriptionSaved(String(root.info.schema || ""),
+                                                String(root.info.name || ""), column, text)
             }
 
             TechnicalTab {
-                schema: String(root.data.schema || "")
-                kind: String(root.data.kind || "table")
+                schema: String(root.info.schema || "")
+                kind: String(root.info.kind || "table")
                 columnCount: root.columnList.length
                 relationCount: root.relationList.length
-                metadata: root.data.technical ? root.data.technical : []
+                metadata: root.info.technical ? root.info.technical : []
             }
         }
     }

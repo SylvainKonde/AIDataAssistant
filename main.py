@@ -1,101 +1,94 @@
-
 """
 AI Data Assistant - Point d'entrée de l'application.
 
 Rôle :
-    - Initialiser l'application Qt.
-    - Charger l'interface QML.
-    - Initialiser le pont entre Python et QML.
-    - Exposer DatabaseBridge à l'interface.
-    - Fermer proprement les ressources à la fermeture.
+    - configurer la journalisation ;
+    - initialiser l'application Qt ;
+    - préparer la base interne (connexions et dictionnaire de données) ;
+    - exposer DatabaseBridge à QML sous le nom « databaseBridge » ;
+    - charger l'interface et libérer les ressources à la fermeture.
 """
 
+from __future__ import annotations
+
+import logging
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QUrl, qInstallMessageHandler
+from PySide6.QtCore import QtMsgType, QUrl, qInstallMessageHandler
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
 
 from backend.database.database_bridge import DatabaseBridge
-
-
-# ---------------------------------------------------------
-# CHEMINS DE L'APPLICATION
-# ---------------------------------------------------------
+from backend.storage.connection_repository import RepositoryError
+from backend.storage.credential_manager import CredentialManagerError
+from backend.storage.data_dictionary_repository import (
+    DataDictionaryError,
+    DataDictionaryRepository,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 QML_MAIN_FILE = BASE_DIR / "frontend" / "main.qml"
 
+logger = logging.getLogger("ai_data_assistant")
 
-# ---------------------------------------------------------
-# FONCTION PRINCIPALE
-# ---------------------------------------------------------
+_QT_LEVELS = {
+    QtMsgType.QtDebugMsg: logging.DEBUG,
+    QtMsgType.QtInfoMsg: logging.INFO,
+    QtMsgType.QtWarningMsg: logging.WARNING,
+    QtMsgType.QtCriticalMsg: logging.ERROR,
+    QtMsgType.QtFatalMsg: logging.CRITICAL,
+}
 
-def qt_message_handler(mode, context, message):
-    location = ""
 
-    if context.file:
-        location = f"{context.file}:{context.line}"
-
-    print(
-        f"\n[QT MESSAGE] {mode} | {location}\n{message}\n",
-        file=sys.stderr,
-        flush=True
+def qt_message_handler(mode, context, message) -> None:
+    """Redirige les messages Qt et QML vers le module logging."""
+    location = f" ({context.file}:{context.line})" if context.file else ""
+    logging.getLogger("qt").log(
+        _QT_LEVELS.get(mode, logging.WARNING), "%s%s", message, location
     )
 
-def main() -> int:
 
-    # Capturer tous les messages internes de Qt et QML
+def main() -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
     qInstallMessageHandler(qt_message_handler)
 
-    # Vérifier l'existence du fichier QML principal
     if not QML_MAIN_FILE.is_file():
-        print(f"ERREUR : fichier QML introuvable : {QML_MAIN_FILE}")
+        logger.error("Fichier QML introuvable : %s", QML_MAIN_FILE)
         return 1
 
-    # Initialiser l'application Qt
     app = QGuiApplication(sys.argv)
     app.setApplicationName("AI Data Assistant")
     app.setOrganizationName("AI Data Assistant")
 
-    # Initialiser le moteur QML
-    engine = QQmlApplicationEngine()
+    # Préparation de la base interne et du coffre des mots de passe.
+    try:
+        DataDictionaryRepository().initialize()
+        bridge = DatabaseBridge()
+    except (DataDictionaryError, RepositoryError, CredentialManagerError) as exc:
+        logger.critical("Démarrage impossible : %s", exc)
+        return 1
 
-    def handle_qml_warnings(warnings):
-        for warning in warnings:
-            print("ERREUR QML :", warning.toString())
-
-    engine.warnings.connect(handle_qml_warnings)
-
-    # Initialiser le pont Python-QML
-    bridge = DatabaseBridge()
-
-    # Exposer DatabaseBridge à QML
-    engine.rootContext().setContextProperty(
-        "databaseBridge",
-        bridge
-    )
-
-    # Fermer proprement les ressources à la fermeture
     app.aboutToQuit.connect(bridge.shutdown)
 
-    # Charger l'interface principale
+    engine = QQmlApplicationEngine()
+    engine.rootContext().setContextProperty("databaseBridge", bridge)
     engine.load(QUrl.fromLocalFile(str(QML_MAIN_FILE)))
 
-    # Vérifier le chargement de l'interface
     if not engine.rootObjects():
-        print("ERREUR : impossible de charger l'interface QML.")
+        logger.critical("Impossible de charger l'interface QML.")
         bridge.shutdown()
         return 1
 
-    # Lancer l'application
-    return app.exec()
+    exit_code = app.exec()
 
+    # Détruire le moteur avant le pont évite des erreurs QML à la fermeture.
+    del engine
+    return exit_code
 
-# ---------------------------------------------------------
-# POINT D'ENTRÉE
-# ---------------------------------------------------------
 
 if __name__ == "__main__":
     sys.exit(main())

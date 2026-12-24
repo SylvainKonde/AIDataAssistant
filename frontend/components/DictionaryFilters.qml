@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls.Basic
 import ".."
+import "." as Local
 
 /*
  * AI Data Assistant - Recherche et filtres
@@ -176,7 +177,7 @@ ColumnLayout {
         TapHandler { onTapped: check.toggled() }
     }
 
-    SearchField {
+    Local.SearchField {
         id: searchField
 
         Layout.fillWidth: true

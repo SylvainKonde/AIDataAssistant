@@ -2,7 +2,6 @@ import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls.Basic
 import "../components"
-import "../components/dictionary"
 
 /*
  * AI Data Assistant - Page « Dictionnaire de données »
@@ -12,8 +11,7 @@ import "../components/dictionary"
  * détails et états. Aucune donnée codée en dur, aucune logique métier.
  *
  * Contrat avec Python (via main.qml) : propriétés en entrée, signaux en sortie.
- * La sélection (connexion, objet ouvert) appartient à main.qml : la page
- * n'écrit jamais dans ces propriétés, elle émet des signaux.
+ * La page n'écrit jamais dans les propriétés de sélection, elle émet des signaux.
  */
 Rectangle {
     id: root
@@ -41,7 +39,7 @@ Rectangle {
     // `columnNames` sert à la recherche par nom de colonne.
     property var tree: []
 
-    // Objet ouvert (conservé par main.qml) et ses détails (fournis par Python).
+    // Objet ouvert et ses détails (fournis par Python).
     property string selectedSchema: ""
     property string selectedName: ""
     property string selectedKind: ""
@@ -61,7 +59,7 @@ Rectangle {
     signal objectSelected(string schema, string name, string kind)
     signal tableDescriptionSaved(string schema, string name, string text)
     signal columnDescriptionSaved(string schema, string table, string column, string text)
-    // Ajout au contrat : lien vers la rubrique « Connexions » quand la liste est vide.
+    // Lien vers la rubrique « Connexions » quand la liste est vide.
     signal openConnectionsRequested()
 
     // ==================================================================
@@ -468,7 +466,7 @@ Rectangle {
                         message: qsTr("Cette opération peut durer quelques instants selon la taille de la base.")
                     }
 
-                    // Erreur de synchronisation
+                    // Erreur
                     StateView {
                         anchors.fill: parent
                         visible: root.viewState === "error"

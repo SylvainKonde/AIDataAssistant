@@ -11,12 +11,12 @@ import "pages"
  *   ├── Sidebar   (components/Sidebar.qml)  : navigation latérale
  *   ├── TopBar    (components/TopBar.qml)   : titre, connexion, notifications, profil
  *   └── Loader                              : page active
- *         ├── "dashboard"   -> Dashboard       (pages/Dashboard.qml)
- *         ├── "connections" -> DataSourcesPage (pages/DataSourcesPage.qml)
+ *         ├── "dashboard"   -> Dashboard          (pages/Dashboard.qml)
+ *         ├── "connections" -> DataSourcesPage    (pages/DataSourcesPage.qml)
+ *         ├── "dictionary"  -> DataDictionaryPage (pages/DataDictionaryPage.qml)
  *         └── autres clés   -> page provisoire
  *
- * Aucune logique métier ici. Les valeurs ci-dessous sont provisoires
- * et seront remplacées plus tard par des objets exposés depuis Python.
+ * Aucune logique métier ici.
  */
 ApplicationWindow {
     id: root
@@ -90,6 +90,7 @@ ApplicationWindow {
         switch (currentPage) {
         case "dashboard":   return dashboardPage
         case "connections": return dataSourcesPage
+        case "dictionary":  return dataDictionaryPage
         default:            return placeholderPage
         }
     }
@@ -119,8 +120,28 @@ ApplicationWindow {
     onCurrentPageChanged: pageFade.restart()
 
     // ------------------------------------------------------------------
+    // Enregistrement des descriptions
+    // La page émet un signal par description. Chaque enregistrement recharge
+    // l'objet : on attend donc que tous les signaux soient émis avant d'écrire,
+    // sinon la liste des modifications changerait pendant son parcours.
+    // ------------------------------------------------------------------
+    property var pendingSaves: []
+
+    function queueSave(action) {
+        pendingSaves.push(action)
+        Qt.callLater(root.flushSaves)
+    }
+
+    function flushSaves() {
+        const actions = pendingSaves
+        pendingSaves = []
+        databaseBridge.clearSaveError()
+        for (let i = 0; i < actions.length; ++i)
+            actions[i]()
+    }
+
+    // ------------------------------------------------------------------
     // Préparation de la communication avec Python (journal console)
-    // Ces fonctions seront remplacées par des appels à un objet Python.
     // ------------------------------------------------------------------
 
     // Le mot de passe saisi ne doit jamais apparaître dans les journaux.
@@ -231,7 +252,7 @@ ApplicationWindow {
                 onLogoutRequested: console.log("Déconnexion : à brancher plus tard")
             }
 
-            // Page active : Dashboard, DataSourcesPage ou page provisoire.
+            // Page active.
             Loader {
                 id: pageLoader
 
@@ -309,6 +330,49 @@ ApplicationWindow {
             onOdbcRefreshRequested: {
                 databaseBridge.refreshOdbcSources()
             }
+        }
+    }
+
+    // ==================================================================
+    // PAGE : DICTIONNAIRE DE DONNÉES
+    // La sélection appartient au pont Python : la page lit, puis émet.
+    // ==================================================================
+    Component {
+        id: dataDictionaryPage
+
+        DataDictionaryPage {
+            id: dictionaryPage
+
+            readonly property var current: databaseBridge.selectedObject
+
+            demoData: false
+            connections: databaseBridge.connections
+            selectedConnectionId: databaseBridge.dictionaryConnectionId
+            loadState: databaseBridge.dictionaryState
+            errorMessage: databaseBridge.dictionaryError
+            tree: databaseBridge.dictionaryTree
+            stats: databaseBridge.dictionaryStats
+
+            selectedObject: current
+            selectedSchema: current && current.schema !== undefined ? current.schema : ""
+            selectedName: current && current.name !== undefined ? current.name : ""
+            selectedKind: current && current.kind !== undefined ? current.kind : ""
+            objectLoading: false
+
+            saving: databaseBridge.saving
+            saveError: databaseBridge.saveError
+
+            onConnectionSelected: (connectionId) =>
+                databaseBridge.selectDictionaryConnection(connectionId)
+            onRefreshRequested: databaseBridge.refreshDictionary()
+            onSyncRequested: databaseBridge.syncDictionary()
+            onObjectSelected: (schema, name, kind) =>
+                databaseBridge.selectObject(schema, name, kind)
+            onTableDescriptionSaved: (schema, name, text) =>
+                root.queueSave(() => databaseBridge.saveTableDescription(schema, name, text))
+            onColumnDescriptionSaved: (schema, table, column, text) =>
+                root.queueSave(() => databaseBridge.saveColumnDescription(schema, table, column, text))
+            onOpenConnectionsRequested: root.navigateTo("connections")
         }
     }
 
