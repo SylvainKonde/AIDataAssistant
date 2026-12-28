@@ -19,7 +19,9 @@ from PySide6.QtCore import QtMsgType, QUrl, qInstallMessageHandler
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
 
+from backend.ai.assistant_bridge import AssistantBridge
 from backend.database.database_bridge import DatabaseBridge
+from backend.reports.report_bridge import ReportBridge
 from backend.storage.connection_repository import RepositoryError
 from backend.storage.credential_manager import CredentialManagerError
 from backend.storage.data_dictionary_repository import (
@@ -72,14 +74,22 @@ def main() -> int:
         logger.critical("Démarrage impossible : %s", exc)
         return 1
 
+    assistant = AssistantBridge(bridge)
+    reports = ReportBridge()
+    reports.set_source(assistant.report_snapshot)
+    app.aboutToQuit.connect(reports.shutdown)
+    app.aboutToQuit.connect(assistant.shutdown)
     app.aboutToQuit.connect(bridge.shutdown)
 
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("databaseBridge", bridge)
+    engine.rootContext().setContextProperty("assistantBridge", assistant)
+    engine.rootContext().setContextProperty("reportBridge", reports)
     engine.load(QUrl.fromLocalFile(str(QML_MAIN_FILE)))
 
     if not engine.rootObjects():
         logger.critical("Impossible de charger l'interface QML.")
+        assistant.shutdown()
         bridge.shutdown()
         return 1
 

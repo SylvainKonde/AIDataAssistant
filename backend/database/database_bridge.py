@@ -5,6 +5,7 @@ Rôle :
     - connexions : sauvegarde, test, suppression (DataSourcesPage.qml) ;
     - dictionnaire : exploration asynchrone, synchronisation, lecture et
       descriptions métier (DataDictionaryPage.qml) ;
+    - requêtes SQL en lecture seule, exécutées hors du thread de l'interface ;
     - renvoyer à QML des données qui ne contiennent JAMAIS de mot de passe.
 
 Contrat du dictionnaire (signal QML -> slot, propriétés en retour) :
@@ -15,12 +16,18 @@ Contrat du dictionnaire (signal QML -> slot, propriétés en retour) :
     tableDescriptionSaved    -> saveTableDescription(schema, name, text)
     columnDescriptionSaved   -> saveColumnDescription(schema, table, column, text)
 
+Contrat des requêtes SQL :
+    executeSqlQuery(connectionId, sql, params) -> requestId ("" à la fermeture)
+    sqlQueryFinished(result) : résultat de SqlQueryExecutor, complété par
+    requestId et connectionId.
+
 L'exploration ne lit que des métadonnées ; rien n'est transmis à une IA.
 """
 
 from __future__ import annotations
 
 import logging
+import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Mapping
@@ -47,6 +54,11 @@ from backend.database.connection_manager import (
     ConnectionManagerError,
 )
 
+from backend.database.sql_query_executor import (
+    QueryResult,
+    SqlQueryExecutor,
+)
+
 
 __all__ = ["DatabaseBridge"]
 
@@ -57,6 +69,14 @@ logger = logging.getLogger(__name__)
 _STORED_FIELDS = (
     "id", "name", "mode", "type",
     "host", "port", "database", "username", "filePath",
+)
+
+# Le pool a deux threads : une seule requête SQL à la fois en laisse un libre
+# pour les tests de connexion et la synchronisation du dictionnaire.
+_MAX_PENDING_QUERIES = 1
+
+_CONNECTION_CHANGED_MESSAGE = (
+    "La connexion a été modifiée ou supprimée : le résultat est abandonné."
 )
 
 
@@ -91,6 +111,18 @@ def _relation_count(obj: Mapping[str, Any]) -> int:
     return len(named) + sum(1 for fk in keys if not fk["name"])
 
 
+def _query_failure(
+    request_id: str, connection_id: str, code: str, message: str, phase: str
+) -> dict[str, Any]:
+    """Échec décidé par le pont, au même format que ceux du moteur SQL."""
+    payload = QueryResult(
+        success=False, error=message, error_code=code, error_phase=phase
+    ).to_dict()
+    payload["requestId"] = request_id
+    payload["connectionId"] = connection_id
+    return payload
+
+
 class DatabaseBridge(QObject):
     """Pont entre l'interface QML et le backend."""
 
@@ -98,7 +130,7 @@ class DatabaseBridge(QObject):
     connectionsChanged = Signal()
     connectionTestFinished = Signal(dict)
     # Noms d'opération : "save", "delete", "test", "odbcRefresh",
-    # "dictionarySync", "dictionarySave".
+    # "dictionarySync", "dictionarySave", "sqlQuery".
     operationSucceeded = Signal(str, str)
     operationFailed = Signal(str, str)
 
@@ -107,19 +139,27 @@ class DatabaseBridge(QObject):
     selectedObjectChanged = Signal()
     savingChanged = Signal()            # saving, saveError
 
+    # --- Requêtes SQL --------------------------------------------------
+    sqlQueryFinished = Signal(dict)
+    # Connexion modifiée ou supprimée (écouté par l'assistant IA).
+    connectionInvalidated = Signal(str)
+
     # Signaux internes : retour des threads vers le thread de l'interface.
     _testCompleted = Signal(str, dict)
     _syncCompleted = Signal(str, str)   # (connectionId, message d'erreur ou "")
+    _queryCompleted = Signal(str, object)   # (requestId, résultat)
 
     def __init__(
         self,
         parent: QObject | None = None,
         manager: ConnectionManager | None = None,
         dictionary: DataDictionaryRepository | None = None,
+        query_executor: SqlQueryExecutor | None = None,
     ) -> None:
         super().__init__(parent)
 
         self._manager = manager or ConnectionManager()
+        self._query_executor = query_executor or SqlQueryExecutor(self._manager)
 
         self._repository = ConnectionRepository()
         self._repository.initialize()
@@ -135,6 +175,9 @@ class DatabaseBridge(QObject):
 
         self._pending_tests: set[str] = set()
         self._pending_syncs: set[str] = set()
+        # requestId -> (connectionId, demande d'abandon)
+        self._pending_queries: dict[str, tuple[str, threading.Event]] = {}
+        self._closing = False
 
         # État du dictionnaire.
         self._dict_id = ""
@@ -154,6 +197,8 @@ class DatabaseBridge(QObject):
             self._on_test_completed, Qt.ConnectionType.QueuedConnection)
         self._syncCompleted.connect(
             self._on_sync_completed, Qt.ConnectionType.QueuedConnection)
+        self._queryCompleted.connect(
+            self._on_query_completed, Qt.ConnectionType.QueuedConnection)
 
     def _load_saved_connections(self) -> None:
         """Charge les connexions et leurs mots de passe depuis les stockages."""
@@ -249,6 +294,7 @@ class DatabaseBridge(QObject):
                 self._secrets.pop(connection_id, None)
 
             self._connections[connection_id] = self._decorate(record)
+            self._cancel_queries(connection_id)
 
             self.connectionsChanged.emit()
             self.dictionaryChanged.emit()
@@ -355,6 +401,7 @@ class DatabaseBridge(QObject):
 
             self._connections.pop(connection_id, None)
             self._secrets.pop(connection_id, None)
+            self._cancel_queries(connection_id)
 
             if connection_id == self._dict_id:
                 self.selectDictionaryConnection("")
@@ -375,6 +422,121 @@ class DatabaseBridge(QObject):
     def refreshOdbcSources(self) -> None:
         self.operationFailed.emit("odbcRefresh",
                                   "La gestion ODBC n'est pas encore disponible.")
+
+    # ------------------------------------------------------------------
+    # Accès interne (Python uniquement, jamais exposé à QML)
+    # ------------------------------------------------------------------
+    def connection_config(self, connection_id: str) -> dict[str, Any] | None:
+        """Copie de la configuration avec secret, ou None."""
+        if self._closing or connection_id not in self._connections:
+            return None
+        return self._full_config(connection_id)
+
+    def explore_structure(self, config: Mapping[str, Any]) -> dict[str, Any]:
+        """Métadonnées de la base (appel bloquant : thread de travail)."""
+        return self._manager.explore_database(config)
+
+    # ------------------------------------------------------------------
+    # Requêtes SQL en lecture seule
+    # ------------------------------------------------------------------
+    @Slot(str, str, "QVariantMap", result=str)
+    def executeSqlQuery(
+        self, connection_id: str, sql: str, params: dict[str, Any]
+    ) -> str:
+        """
+        Demande l'exécution asynchrone d'une requête. Retourne un requestId ;
+        le résultat, succès comme refus, arrive ensuite par sqlQueryFinished.
+        Pendant la fermeture, retourne "" et n'émet aucun résultat.
+        """
+        if self._closing:
+            return ""
+
+        request_id = uuid.uuid4().hex
+
+        def reject(code: str, message: str) -> str:
+            # Signal différé : QML reçoit d'abord le requestId.
+            self._queryCompleted.emit(request_id, _query_failure(
+                request_id, connection_id, code, message, "arguments"))
+            return request_id
+
+        if connection_id not in self._connections:
+            return reject("connection_not_found", "Connexion introuvable.")
+        if len(self._pending_queries) >= _MAX_PENDING_QUERIES:
+            return reject("query_busy", "Une requête est déjà en cours d'exécution.")
+
+        try:
+            values = dict(params or {})
+            config = self._full_config(connection_id)
+            cancelled = threading.Event()
+            self._pending_queries[request_id] = (connection_id, cancelled)
+            self._executor.submit(
+                self._run_query, request_id, connection_id,
+                config, sql, values, cancelled)
+        except Exception as exc:  # noqa: BLE001
+            self._pending_queries.pop(request_id, None)
+            logger.error("Échec du lancement de la requête : %s", type(exc).__name__)
+            return reject("unexpected", "La requête n'a pas pu être lancée.")
+
+        return request_id
+
+    def _run_query(
+        self,
+        request_id: str,
+        connection_id: str,
+        config: dict[str, Any],
+        sql: str,
+        params: dict[str, Any],
+        cancelled: threading.Event,
+    ) -> None:
+        """Thread de travail. Le SQL et les paramètres ne sont pas journalisés."""
+        try:
+            if cancelled.is_set():
+                # Abandonnée avant son démarrage : rien n'est exécuté.
+                payload = _query_failure(
+                    request_id, connection_id, "connection_changed",
+                    _CONNECTION_CHANGED_MESSAGE, "connection")
+            else:
+                payload = self._query_executor.execute(config, sql, params).to_dict()
+                payload["requestId"] = request_id
+                payload["connectionId"] = connection_id
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Exception inattendue pendant la requête : %s",
+                         type(exc).__name__)
+            payload = _query_failure(
+                request_id, connection_id, "unexpected",
+                "Erreur inattendue pendant l'exécution.", "execution")
+        finally:
+            config["password"] = ""
+
+        try:
+            self._queryCompleted.emit(request_id, payload)
+        except RuntimeError:  # Objet Qt déjà détruit à la fermeture.
+            logger.info("Résultat abandonné : l'application est fermée.")
+
+    @Slot(str, object)
+    def _on_query_completed(self, request_id: str, payload: dict[str, Any]) -> None:
+        pending = self._pending_queries.pop(request_id, None)
+        if self._closing:
+            return
+
+        if pending is not None:
+            connection_id, cancelled = pending
+            if cancelled.is_set() or connection_id not in self._connections:
+                # Les lignes d'une ancienne configuration ne sont pas transmises.
+                payload = _query_failure(
+                    request_id, connection_id, "connection_changed",
+                    _CONNECTION_CHANGED_MESSAGE, "connection")
+
+        self.sqlQueryFinished.emit(payload)
+        if not payload["success"]:
+            self.operationFailed.emit("sqlQuery", str(payload["error"]))
+
+    def _cancel_queries(self, connection_id: str) -> None:
+        """Marque comme abandonnées les requêtes de cette connexion."""
+        self.connectionInvalidated.emit(connection_id)
+        for pending_id, cancelled in self._pending_queries.values():
+            if pending_id == connection_id:
+                cancelled.set()
 
     # ------------------------------------------------------------------
     # Dictionnaire : sélection et lecture
@@ -608,10 +770,14 @@ class DatabaseBridge(QObject):
     # Cycle de vie et méthodes internes
     # ------------------------------------------------------------------
     def shutdown(self) -> None:
+        self._closing = True
+        for _, cancelled in self._pending_queries.values():
+            cancelled.set()
         self._executor.shutdown(wait=False, cancel_futures=True)
         self._secrets.clear()
         self._pending_tests.clear()
         self._pending_syncs.clear()
+        self._pending_queries.clear()
 
     @staticmethod
     def _new_id() -> str:

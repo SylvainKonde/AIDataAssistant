@@ -91,6 +91,8 @@ ApplicationWindow {
         case "dashboard":   return dashboardPage
         case "connections": return dataSourcesPage
         case "dictionary":  return dataDictionaryPage
+        case "assistant":   return assistantPage
+        case "reports":     return reportsPage
         default:            return placeholderPage
         }
     }
@@ -174,8 +176,8 @@ ApplicationWindow {
     property int reportsCount: 17
 
     // Moteur IA : "ready", "busy", "unconfigured" ou "error"
-    property string aiEngineStatus: "unconfigured"
-    property string aiEngineName: ""
+    property string aiEngineStatus: assistantBridge.providerState
+    property string aiEngineName: assistantBridge.providerName
 
     // ------------------------------------------------------------------
     // Thème (aligné sur les composants)
@@ -374,6 +376,60 @@ ApplicationWindow {
                 root.queueSave(() => databaseBridge.saveColumnDescription(schema, table, column, text))
             onOpenConnectionsRequested: root.navigateTo("connections")
         }
+    }
+
+    // ==================================================================
+    // PAGE : ASSISTANT IA (l'état de la conversation reste côté Python)
+    // ==================================================================
+    Component {
+        id: assistantPage
+
+        AssistantPage {
+            connections: databaseBridge.connections
+            selectedConnectionId: assistantBridge.selectedConnectionId
+            messages: assistantBridge.messages
+            generatedSql: assistantBridge.generatedSql
+            queryResult: assistantBridge.queryResult
+            processing: assistantBridge.processing
+            errorMessage: assistantBridge.errorMessage
+            providerState: assistantBridge.providerState
+            providerStatusText: assistantBridge.providerStatusText
+            hasApiKey: assistantBridge.hasApiKey
+            models: assistantBridge.models
+            model: assistantBridge.model
+            sendResults: assistantBridge.sendResults
+
+            onConnectionSelected: (connectionId) => assistantBridge.selectConnection(connectionId)
+            conversations: assistantBridge.conversations
+            currentConversationId: assistantBridge.currentConversationId
+            restoredNotice: assistantBridge.restoredNotice
+            reports: reportBridge
+            hasExchange: assistantBridge.hasExchange
+            onConversationSelected: (conversationId) => assistantBridge.openConversation(conversationId)
+            onConversationDeleteRequested: (conversationId) => assistantBridge.deleteConversation(conversationId)
+            onConversationRenameRequested: (conversationId, title) =>
+                assistantBridge.renameConversation(conversationId, title)
+            onQuestionSubmitted: (question, connectionId) => {
+                if (!assistantBridge.submitQuestion(question, connectionId))
+                    draft = question
+            }
+            onNewConversationRequested: assistantBridge.newConversation()
+            onOpenConnectionsRequested: root.navigateTo("connections")
+            onSaveApiKeyRequested: (key) => assistantBridge.saveApiKey(key)
+            onDeleteApiKeyRequested: assistantBridge.deleteApiKey()
+            onTestProviderRequested: assistantBridge.testProvider()
+            onModelSelected: (model) => assistantBridge.setModel(model)
+            onSendResultsToggled: (enabled) => assistantBridge.setSendResults(enabled)
+        }
+    }
+
+    // ==================================================================
+    // PAGE : RAPPORTS
+    // ==================================================================
+    Component {
+        id: reportsPage
+
+        ReportsPage { bridge: reportBridge }
     }
 
     // ==================================================================

@@ -1,0 +1,1 @@
+"""Historique persistant des conversations."""

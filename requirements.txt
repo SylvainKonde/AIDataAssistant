@@ -1,1 +1,5 @@
 PySide6
+google-genai>=3.12,<4
+SQLAlchemy>=2.0
+sqlglot>=30,<31
+keyring
